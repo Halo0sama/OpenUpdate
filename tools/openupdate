@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Optional ADB client for the CLI built into OpenUpdate."""
+import argparse
+import json
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+def call(adb, method, argument=None):
+    cmd = ['content', 'call', '--uri', 'content://io.github.opensourceupdater.cli',
+           '--method', method]
+    if argument is not None:
+        cmd.extend(['--arg', argument])
+    result = subprocess.run(adb + ['shell', shlex.join(cmd)], capture_output=True,
+                            text=True, timeout=20, check=False)
+    match = re.search(r'json=(\{.*\})\}\]\s*$', result.stdout, re.S)
+    if not match:
+        raise RuntimeError((result.stderr or result.stdout).strip() or 'No CLI reply')
+    return json.loads(match.group(1))
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, epilog='Use openupdate help to list device commands.')
+    parser.add_argument('-s', '--serial')
+    parser.add_argument('--wait', action='store_true', help='poll status until idle or confirmation')
+    parser.add_argument('--timeout', type=int, default=600)
+    parser.add_argument('command', nargs='?', default='status')
+    parser.add_argument('argument', nargs='?')
+    args = parser.parse_args()
+    adb = ['adb'] + (['-s', args.serial] if args.serial else [])
+    data = call(adb, args.command, args.argument)
+    deadline = time.monotonic() + args.timeout
+    batch = data.get('batchStarted')
+    while args.wait and data.get('ok') and data.get('state') in ('scanning','updating','cancelling'):
+        if time.monotonic() >= deadline:
+            print(json.dumps(data, ensure_ascii=False))
+            return 124
+        time.sleep(1)
+        data = call(adb, 'status')
+        if batch and data.get('batchStarted') != batch:
+            raise RuntimeError('Device process or batch changed. Check status.')
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if not data.get('ok'):
+        return 1
+    if args.wait:
+        if data.get('state') in ('confirmation','paused'):
+            return 2
+        if data.get('failed') and args.command in ('update','retry','resume','status'):
+            return 3
+        if data.get('status','').startswith('扫描失败'):
+            return 4
+    return 0
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except (RuntimeError, ValueError, OSError, subprocess.SubprocessError) as error:
+        print(json.dumps({'ok':False,'error':str(error)}, ensure_ascii=False))
+        sys.exit(1)
